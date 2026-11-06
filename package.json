@@ -1,0 +1,18 @@
+{
+  "name": "ecolearn_admin_cli",
+  "version": "1.0.0",
+  "description": "",
+  "main": "index.js",
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "commonjs",
+  "dependencies": {
+    "firebase-admin": "^14.2.0",
+    "mime-types": "^3.0.2",
+    "readline-sync": "^1.4.10"
+  }
+}
