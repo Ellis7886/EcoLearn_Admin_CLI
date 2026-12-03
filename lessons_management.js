@@ -1,5 +1,9 @@
 const readline = require("readline-sync");
 const { db } = require("./firebase");
+const {
+    deleteLessonCompletely,
+    countLessonContent
+} = require("./helpers");
 
 async function listLessons() {
 
@@ -54,7 +58,13 @@ async function addLesson() {
 
     console.log("====== Add Lesson ======\n");
 
-    const title = readline.question("Lesson Title: ");
+    const title = readline.question("Lesson Title: ").trim();
+
+    if (title === "") {
+        console.log("\nTitle cannot be empty.");
+        readline.question("\nPress Enter to continue...");
+        return;
+    }
 
     const description = readline.question("Description: ");
 
@@ -143,7 +153,14 @@ async function deleteLesson() {
 
     const selectedLesson = lessons[choice - 1];
 
+    const content = await countLessonContent(selectedLesson.id);
+
     console.log(`\nYou are about to delete: ${selectedLesson.title}`);
+    console.log(
+        `This also deletes ${content.chapters} chapter(s), ` +
+        `${content.materials} material(s) with their files, ` +
+        `and ${content.quizzes} quiz(zes).`
+    );
 
     const confirm = readline.question("Are you sure? (Y/N): ");
 
@@ -153,11 +170,13 @@ async function deleteLesson() {
         return;
     }
 
-    await db.collection("lessons")
-        .doc(selectedLesson.id)
-        .delete();
+    // NEW: deletes everything that belongs to the lesson
+    const result = await deleteLessonCompletely(selectedLesson.id);
 
-    console.log("\n✓ Lesson deleted successfully.");
+    console.log(
+        `\n✓ Lesson deleted with ${result.chapters} chapter(s), ` +
+        `${result.materials} material(s) and ${result.quizzes} quiz(zes).`
+    );
 
     readline.question("\nPress Enter to continue...");
 }

@@ -1,5 +1,6 @@
 const readline = require("readline-sync");
 const { db } = require("./firebase");
+const { deleteChapterCompletely } = require("./helpers");
 const { listLessons } = require("./lessons_management");
 
 // ======================================
@@ -10,32 +11,37 @@ async function listChapters() {
 
     console.clear();
 
-    const snapshot = await db.collection("chapters").orderBy("order").get();
+    const [chapterSnapshot, lessonSnapshot] = await Promise.all([
+        db.collection("chapters").get(),
+        db.collection("lessons").get()
+    ]);
 
-    const chapters = [];
+    const lessonTitles = {};
+    lessonSnapshot.forEach(doc => {
+        lessonTitles[doc.id] = doc.data().title;
+    });
+
+    const chapters = chapterSnapshot.docs.map(doc => ({
+        id: doc.id,
+        ...doc.data()
+    }));
+
+    // CHANGED: grouped by lesson, then by display order
+    chapters.sort((a, b) =>
+        String(lessonTitles[a.lesson_id] || "").localeCompare(String(lessonTitles[b.lesson_id] || "")) ||
+        (a.order || 0) - (b.order || 0)
+    );
 
     console.log("====== Chapter List ======\n");
 
-    let index = 1;
+    chapters.forEach((chapter, i) => {
+        const lessonTitle = lessonTitles[chapter.lesson_id] || "(lesson missing)";
 
-    snapshot.forEach(doc => {
-
-        const chapter = doc.data();
-
-        chapters.push({
-
-            id: doc.id,
-            ...chapter
-
-        });
-
-        console.log(`${index}. ${chapter.title}`);
+        console.log(`${i + 1}. ${chapter.title}`);
+        console.log(`   Lesson : ${lessonTitle}`);
         console.log(`   ${chapter.description}`);
-        console.log(`   Order : ${chapter.order}`);
+        console.log(`   Order  : ${chapter.order}`);
         console.log("");
-
-        index++;
-
     });
 
     return chapters;
@@ -214,6 +220,8 @@ async function deleteChapter() {
     console.log(`Title : ${selectedChapter.title}`);
     console.log(`Description : ${selectedChapter.description}`);
 
+    console.log("\nAll materials of this chapter (and their files) are deleted too.");
+
     const confirm = readline.question("\nAre you sure? (Y/N): ");
 
     if (confirm.toUpperCase() !== "Y") {
@@ -224,11 +232,12 @@ async function deleteChapter() {
 
     }
 
-    await db.collection("chapters")
-        .doc(selectedChapter.id)
-        .delete();
+    // NEW: also deletes the chapter's materials and their files
+    const materialCount = await deleteChapterCompletely(selectedChapter.id);
 
-    console.log("\n✓ Chapter deleted successfully.");
+    console.log(
+        `\n✓ Chapter deleted with ${materialCount} material(s).`
+    );
 
     readline.question("\nPress Enter to continue...");
 

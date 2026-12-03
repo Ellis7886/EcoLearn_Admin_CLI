@@ -37,7 +37,21 @@ async function addQuiz() {
 
     console.log("====== Add Quiz ======\n");
     const lessons = await listLessons();
+    if (lessons.length === 0) {
+        console.log("\nNo lessons found. Add a lesson first.");
+        readline.question("\nPress Enter...");
+        return;
+    }
+
     const choice = readline.questionInt("\nSelect Lesson: ");
+
+    // FIXED: an invalid number used to crash the CLI
+    if (choice < 1 || choice > lessons.length) {
+        console.log("\nInvalid lesson.");
+        readline.question("\nPress Enter...");
+        return;
+    }
+
     const selectedLesson = lessons[choice - 1];
     const title = readline.question("Quiz Title: ");
     const description = readline.question("Description: ");
@@ -269,7 +283,16 @@ async function addQuestion() {
     const optionC = readline.question("Option C: ");
     const optionD = readline.question("Option D: ");
 
-    const correctAnswer = readline.question("Correct Answer (A/B/C/D): ").toUpperCase();
+    // FIXED: only A, B, C or D is accepted (a wrong value made
+    // the question impossible to answer in the app)
+    let correctAnswer = "";
+
+    while (!["A", "B", "C", "D"].includes(correctAnswer)) {
+        correctAnswer = readline
+            .question("Correct Answer (A/B/C/D): ")
+            .trim()
+            .toUpperCase();
+    }
 
     const newQuestion = {
 
@@ -399,6 +422,7 @@ async function editQuestion() {
 
     let newCorrectAnswer = readline
         .question("\nNew Correct Answer (A/B/C/D, Leave blank to keep): ")
+        .trim()
         .toUpperCase();
 
     if (

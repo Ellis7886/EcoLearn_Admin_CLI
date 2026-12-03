@@ -1,21 +1,15 @@
 const {setGlobalOptions} = require("firebase-functions");
 const {onObjectFinalized} = require("firebase-functions/storage");
-
 const {initializeApp} = require("firebase-admin/app");
 const {getStorage} = require("firebase-admin/storage");
-const {getFirestore} = require("firebase-admin/firestore");
-
+const {getFirestore, FieldValue} = require("firebase-admin/firestore");
 const logger = require("firebase-functions/logger");
-
 const sharp = require("sharp");
-
 const ffmpegPath = require("ffmpeg-static");
 const {spawn} = require("child_process");
-
 const path = require("path");
 const os = require("os");
 const fs = require("fs");
-
 
 // ========================================
 // Firebase Setup
@@ -23,6 +17,9 @@ const fs = require("fs");
 
 setGlobalOptions({
   maxInstances: 10,
+  // Same region as the Storage bucket: files no longer travel
+  // between Asia and the USA during processing.
+  region: "asia-southeast1",
 });
 
 initializeApp();
@@ -31,126 +28,102 @@ const storage = getStorage();
 const db = getFirestore();
 
 // ========================================
+// Optimisation settings
+// (written to Firestore with every material so the thesis
+// can report exactly how each Eco file was produced)
+// ========================================
+
+const IMAGE_SETTINGS = {
+  maxWidth: 1280,
+  maxHeight: 720,
+  jpegQuality: 80,
+};
+
+const VIDEO_SETTINGS = {
+  maxWidth: 1280,
+  maxHeight: 720,
+  // Maximum frame rate. Videos below it keep their own rate
+  // (a 24 fps video is NOT raised to 30 fps any more).
+  maxFps: 30,
+  crf: 28,
+  // x264 speed preset. "veryfast" encodes about 2-3x faster than
+  // the default "medium"; files are ~10-20 % larger at the same
+  // CRF. Use "faster" for smaller files, "medium" for the smallest.
+  preset: "veryfast",
+  audioBitrate: "128k",
+};
+
+// ========================================
 // Main Storage Trigger
 // ========================================
 
 exports.optimizeMaterial = onObjectFinalized(
     {
-      cpu: 2,
-      memory: "2GiB",
+      // More CPU = faster FFmpeg (it uses all cores).
+      cpu: 4,
+      memory: "4GiB",
       timeoutSeconds: 540,
     },
-
     async (event) => {
       const object = event.data;
-
       const filePath = object.name;
-      const contentType = object.contentType;
+      const contentType = object.contentType || "";
 
-      logger.info(
-          `New file uploaded: ${filePath}`,
-      );
+      logger.info(`New file uploaded: ${filePath}`);
 
-      // ========================================
-      // Only process materials/original/
-      // ========================================
-
-      if (
-        !filePath ||
-            !filePath.startsWith("materials/original/")
-      ) {
-        logger.info(
-            "File is not an original material. Skipping.",
-        );
-
+      // Only process materials/original/MATERIAL_ID/file
+      if (!filePath || !filePath.startsWith("materials/original/")) {
+        logger.info("File is not an original material. Skipping.");
         return;
       }
-
-      // ========================================
-      // Check file type
-      // ========================================
-
-      if (!contentType) {
-        logger.info(
-            "File has no content type. Skipping.",
-        );
-
-        return;
-      }
-
-
-      // ========================================
-      // Extract Material ID
-      // ========================================
 
       const parts = filePath.split("/");
 
-      /*
-        Expected:
-
-        materials/original/MATERIAL_ID/file.jpg
-
-        parts[0] = materials
-        parts[1] = original
-        parts[2] = MATERIAL_ID
-        parts[3] = file.jpg
-        */
-
       if (parts.length < 4) {
-        logger.error(
-            `Invalid material path: ${filePath}`,
-        );
-
+        logger.error(`Invalid material path: ${filePath}`);
         return;
       }
 
       const materialId = parts[2];
-      const fileName = parts[3];
+      const fileName = parts.slice(3).join("/");
+      const originalSize = Number(object.size) || 0;
+      const bucket = storage.bucket(object.bucket);
 
-      logger.info(
-          `Material ID: ${materialId}`,
-      );
+      logger.info(`Material ID: ${materialId} (${contentType})`);
 
+      const job = {
+        bucket,
+        filePath,
+        materialId,
+        fileName,
+        originalSize,
+      };
 
-      // ========================================
-      // IMAGE
-      // ========================================
+      try {
+        if (contentType.startsWith("image/")) {
+          await processImage(job);
+        } else if (contentType.startsWith("video/")) {
+          await processVideo(job);
+        } else if (contentType === "application/pdf") {
+          await processPdf(job);
+        } else {
+          logger.info(`Unsupported file type: ${contentType}`);
 
-      if (contentType.startsWith("image/")) {
-        await processImage(
-            storage.bucket(),
-            db,
-            filePath,
-            materialId,
-            fileName,
-        );
+          await updateMaterial(materialId, {
+            optimization_status: "unsupported",
+            optimization_error: `Unsupported file type: ${contentType}`,
+          });
+        }
+      } catch (error) {
+        logger.error(`Optimisation failed for ${filePath}`, error);
 
-        return;
+        // NEW: the CLI and the thesis can see which files failed
+        await updateMaterial(materialId, {
+          optimization_status: "failed",
+          optimization_error: String(error && error.message ?
+            error.message : error),
+        });
       }
-
-      // ========================================
-      // VIDEO
-      // ========================================
-
-      if (contentType.startsWith("video/")) {
-        await processVideo(
-            storage.bucket(),
-            db,
-            filePath,
-            materialId,
-            fileName,
-        );
-
-        return;
-      }
-
-      // ========================================
-      // Unsupported file
-      // ========================================
-
-      logger.info(
-          `Unsupported file type: ${contentType}`,
-      );
     },
 );
 
@@ -158,262 +131,212 @@ exports.optimizeMaterial = onObjectFinalized(
 // IMAGE PROCESSING
 // ========================================
 
-async function processImage(
-    bucket,
-    db,
-    filePath,
-    materialId,
-    fileName,
-) {
-  logger.info(
-      `Starting image optimization: ${fileName}`,
-  );
+async function processImage(job) {
+  logger.info(`Starting image optimisation: ${job.fileName}`);
 
-  // ----------------------------------------
-  // Temporary input file
-  // ----------------------------------------
+  const baseName = path.parse(job.fileName).name;
+  const optimizedFileName = `${baseName}_720p.jpg`;
 
-  const tempInputPath =
-        path.join(
-            os.tmpdir(),
-            fileName,
-        );
+  // Temporary files are prefixed with the material ID so two
+  // uploads with the same file name never overwrite each other.
+  const tempInputPath = tempPath(job, path.basename(job.fileName));
+  const tempOutputPath = tempPath(job, optimizedFileName);
 
-  // ----------------------------------------
-  // Optimized filename
-  // ----------------------------------------
+  try {
+    await job.bucket.file(job.filePath).download({
+      destination: tempInputPath,
+    });
 
-  const optimizedFileName =
-        path.parse(fileName).name +
-        "_720p.jpg";
+    await sharp(tempInputPath)
+        .rotate() // keep the photo the right way up (EXIF)
+        .resize({
+          width: IMAGE_SETTINGS.maxWidth,
+          height: IMAGE_SETTINGS.maxHeight,
+          fit: "inside",
+          withoutEnlargement: true,
+        })
+        // Transparent PNGs get a white (not black) background
+        .flatten({background: "#ffffff"})
+        .jpeg({
+          quality: IMAGE_SETTINGS.jpegQuality,
+          mozjpeg: true,
+        })
+        .toFile(tempOutputPath);
 
-
-  const tempOutputPath =
-        path.join(
-            os.tmpdir(),
-            optimizedFileName,
-        );
-
-
-  // ----------------------------------------
-  // Download original image
-  // ----------------------------------------
-
-  await bucket
-      .file(filePath)
-      .download({
-        destination: tempInputPath,
-      });
-
-  logger.info(
-      "Original image downloaded.",
-  );
-
-
-  // ----------------------------------------
-  // Resize image
-  // ----------------------------------------
-
-  await sharp(tempInputPath)
-      .resize({
-        width: 1280,
-        height: 720,
-        fit: "inside",
-        withoutEnlargement: true,
-      })
-      .jpeg({
-        quality: 80,
-      })
-      .toFile(tempOutputPath);
-
-  logger.info(
-      "Image optimization completed.",
-  );
-
-
-  // ----------------------------------------
-  // Upload optimized image
-  // ----------------------------------------
-
-  const optimizedPath =
-        `materials/optimized/${materialId}/${optimizedFileName}`;
-
-
-  await bucket.upload(
+    await saveOptimizedFile(job, {
       tempOutputPath,
-      {
-        destination: optimizedPath,
+      optimizedFileName,
+      contentType: "image/jpeg",
+      method:
+        `sharp: fit inside ${IMAGE_SETTINGS.maxWidth}x` +
+        `${IMAGE_SETTINGS.maxHeight}, JPEG quality ` +
+        `${IMAGE_SETTINGS.jpegQuality} (mozjpeg)`,
+    });
+  } finally {
+    cleanupFile(tempInputPath);
+    cleanupFile(tempOutputPath);
+  }
 
-        metadata: {
-          contentType: "image/jpeg",
-        },
-      },
-  );
-
-
-  logger.info(
-      `Optimized image uploaded: ${optimizedPath}`,
-  );
-
-
-  // ----------------------------------------
-  // Update Firestore
-  // ----------------------------------------
-
-  await db
-      .collection("materials")
-      .doc(materialId)
-      .update({
-
-        eco_file_path: optimizedPath,
-
-        optimization_status: "completed",
-
-      });
-
-
-  logger.info(
-      "Firestore material updated.",
-  );
-
-
-  // ----------------------------------------
-  // Delete temporary files
-  // ----------------------------------------
-
-  cleanupFile(tempInputPath);
-  cleanupFile(tempOutputPath);
-
-
-  logger.info(
-      "Image processing completed.",
-  );
+  logger.info("Image processing completed.");
 }
-
 
 // ========================================
 // VIDEO PROCESSING
 // ========================================
 
-async function processVideo(
-    bucket,
-    db,
-    filePath,
-    materialId,
-    fileName,
-) {
-  logger.info(
-      `Starting video optimization: ${fileName}`,
-  );
+async function processVideo(job) {
+  logger.info(`Starting video optimisation: ${job.fileName}`);
 
-  // ========================================
-  // Temporary input
-  // ========================================
+  const baseName = path.parse(job.fileName).name;
+  const optimizedFileName = `${baseName}_720p.mp4`;
 
-  const tempInputPath =
-      path.join(
-          os.tmpdir(),
-          fileName,
-      );
+  const tempInputPath = tempPath(job, path.basename(job.fileName));
+  const tempOutputPath = tempPath(job, optimizedFileName);
 
-  // ========================================
-  // Optimized filename
-  // ========================================
+  try {
+    logger.info("Downloading original video...");
 
-  const optimizedFileName =
-      path.parse(fileName).name +
-      "_720p.mp4";
+    await job.bucket.file(job.filePath).download({
+      destination: tempInputPath,
+    });
 
-  const tempOutputPath =
-      path.join(
-          os.tmpdir(),
-          optimizedFileName,
-      );
+    logger.info("Starting FFmpeg video optimisation...");
 
-  // ========================================
-  // Download original video
-  // ========================================
+    await runFFmpegWithProgress(tempInputPath, tempOutputPath);
 
-  logger.info(
-      "Downloading original video...",
-  );
-
-  await bucket
-      .file(filePath)
-      .download({
-        destination: tempInputPath,
-      });
-
-  logger.info(
-      "Original video downloaded.",
-  );
-
-  // ========================================
-  // FFmpeg processing
-  // ========================================
-
-  logger.info(
-      "Starting FFmpeg video optimization...",
-  );
-
-  await runFFmpegWithProgress(
-      tempInputPath,
+    await saveOptimizedFile(job, {
       tempOutputPath,
-  );
+      optimizedFileName,
+      contentType: "video/mp4",
+      method:
+        `ffmpeg: H.264 max ${VIDEO_SETTINGS.maxWidth}x` +
+        `${VIDEO_SETTINGS.maxHeight}, max ${VIDEO_SETTINGS.maxFps} fps, ` +
+        `CRF ${VIDEO_SETTINGS.crf}, preset ${VIDEO_SETTINGS.preset}, ` +
+        `AAC ${VIDEO_SETTINGS.audioBitrate}, faststart`,
+    });
+  } finally {
+    cleanupFile(tempInputPath);
+    cleanupFile(tempOutputPath);
+  }
 
-  logger.info(
-      "Video optimization completed.",
-  );
+  logger.info("Video processing completed.");
+}
 
-  // ========================================
-  // Upload optimized video
-  // ========================================
+// ========================================
+// PDF PROCESSING (NEW)
+// ========================================
+
+// PDFs are not compressed (that would need Ghostscript, which is
+// not available in Cloud Functions). The original is copied to
+// the optimized folder so the app's Eco Mode can still download
+// it ONCE and open it offline afterwards.
+async function processPdf(job) {
+  logger.info(`Preparing PDF for Eco Mode: ${job.fileName}`);
 
   const optimizedPath =
-      `materials/optimized/${materialId}/` +
-      `${optimizedFileName}`;
+    `materials/optimized/${job.materialId}/` +
+    `${path.basename(job.fileName)}`;
 
-  await bucket.upload(
-      tempOutputPath,
-      {
-        destination: optimizedPath,
+  await job.bucket.file(job.filePath).copy(job.bucket.file(optimizedPath));
 
-        metadata: {
-          contentType: "video/mp4",
-        },
+  await updateMaterial(job.materialId, {
+    eco_file_path: optimizedPath,
+    optimization_status: "completed",
+    optimization_method: "copied unchanged (PDF not compressed)",
+    original_size_bytes: job.originalSize,
+    eco_size_bytes: job.originalSize,
+    size_reduction_percent: 0,
+    optimized_at: FieldValue.serverTimestamp(),
+  });
+
+  logger.info(`PDF copied for Eco Mode: ${optimizedPath}`);
+}
+
+// ========================================
+// Save optimised file (shared by image + video)
+// ========================================
+
+// Uploads the optimised file and records the sizes. If the
+// "optimised" file is NOT smaller than the original, the original
+// is used instead, so Eco Mode never downloads more data.
+async function saveOptimizedFile(job, options) {
+  const optimizedSize = fs.statSync(options.tempOutputPath).size;
+  const originalSize = job.originalSize;
+
+  let optimizedPath;
+  let ecoSize;
+  let method = options.method;
+
+  if (originalSize > 0 && optimizedSize >= originalSize) {
+    logger.info(
+        `Optimised file (${optimizedSize} B) is not smaller than ` +
+        `the original (${originalSize} B). Using the original.`,
+    );
+
+    optimizedPath =
+      `materials/optimized/${job.materialId}/` +
+      `${path.basename(job.fileName)}`;
+
+    await job.bucket.file(job.filePath).copy(
+        job.bucket.file(optimizedPath),
+    );
+
+    ecoSize = originalSize;
+    method = `original kept (optimised was not smaller): ${method}`;
+  } else {
+    optimizedPath =
+      `materials/optimized/${job.materialId}/` +
+      `${options.optimizedFileName}`;
+
+    await job.bucket.upload(options.tempOutputPath, {
+      destination: optimizedPath,
+      metadata: {
+        contentType: options.contentType,
       },
-  );
+    });
+
+    ecoSize = optimizedSize;
+  }
+
+  const reduction = originalSize > 0 ?
+    Math.round((1 - ecoSize / originalSize) * 1000) / 10 :
+    0;
+
+  // NEW: sizes are stored for the thesis (Objective 1 and 2)
+  await updateMaterial(job.materialId, {
+    eco_file_path: optimizedPath,
+    optimization_status: "completed",
+    optimization_method: method,
+    original_size_bytes: originalSize,
+    eco_size_bytes: ecoSize,
+    size_reduction_percent: reduction,
+    optimized_at: FieldValue.serverTimestamp(),
+  });
 
   logger.info(
-      `Optimized video uploaded: ${optimizedPath}`,
+      `Optimised file saved: ${optimizedPath} ` +
+      `(${originalSize} B -> ${ecoSize} B, -${reduction}%)`,
   );
+}
 
-  // ========================================
-  // Update Firestore
-  // ========================================
+// ========================================
+// Helpers
+// ========================================
 
-  await db
-      .collection("materials")
-      .doc(materialId)
-      .update({
-        eco_file_path: optimizedPath,
-        optimization_status: "completed",
-      });
+function tempPath(job, fileName) {
+  return path.join(os.tmpdir(), `${job.materialId}_${fileName}`);
+}
 
-  logger.info(
-      "Firestore material updated.",
-  );
-
-  // ========================================
-  // Delete temporary files
-  // ========================================
-
-  cleanupFile(tempInputPath);
-  cleanupFile(tempOutputPath);
-
-  logger.info(
-      "Video processing completed.",
-  );
+// Updates the material document. Does nothing (only logs) if the
+// material was deleted while its file was being processed.
+async function updateMaterial(materialId, data) {
+  try {
+    await db.collection("materials").doc(materialId).update(data);
+  } catch (error) {
+    logger.warn(
+        `Could not update material ${materialId}: ${error.message}`,
+    );
+  }
 }
 
 // ========================================
@@ -428,6 +351,7 @@ function runFFmpegWithProgress(
     const ffmpeg = spawn(
         ffmpegPath,
         [
+          "-y",
           "-i",
           inputPath,
 
@@ -437,16 +361,22 @@ function runFFmpegWithProgress(
 
           // Maximum 720p
           "-vf",
-          "scale=w=1280:h=720:" +
-          "force_original_aspect_ratio=decrease",
+          `scale=w=${VIDEO_SETTINGS.maxWidth}:` +
+          `h=${VIDEO_SETTINGS.maxHeight}:` +
+          "force_original_aspect_ratio=decrease," +
+          // H.264 needs even width and height
+          "scale=trunc(iw/2)*2:trunc(ih/2)*2",
 
-          // 30 FPS
-          "-r",
-          "30",
+          // Only lowers the frame rate if it is above the maximum
+          "-fpsmax",
+          String(VIDEO_SETTINGS.maxFps),
 
           // Compression quality
           "-crf",
-          "28",
+          String(VIDEO_SETTINGS.crf),
+          // Encoding speed
+          "-preset",
+          VIDEO_SETTINGS.preset,
 
           // Audio codec
           "-c:a",
@@ -454,7 +384,7 @@ function runFFmpegWithProgress(
 
           // Audio bitrate
           "-b:a",
-          "128k",
+          VIDEO_SETTINGS.audioBitrate,
 
           // Better streaming
           "-movflags",

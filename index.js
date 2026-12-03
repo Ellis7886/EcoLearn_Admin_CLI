@@ -23,31 +23,37 @@ async function menu() {
 
         const choice = readline.question("\nSelect: ");
 
-        switch (choice) {
+        try {
+            switch (choice) {
 
-            case "1":
-                await lessonMenu();
-                break;
+                case "1":
+                    await lessonMenu();
+                    break;
 
-            case "2":
-                await chapterMenu();
-                break;
+                case "2":
+                    await chapterMenu();
+                    break;
 
-            case "3":
-                await materialMenu();
-                break;
+                case "3":
+                    await materialMenu();
+                    break;
 
-            case "4":
-                await quizMenu();
-                break;
+                case "4":
+                    await quizMenu();
+                    break;
 
-            case "5":
-                console.log("\nGoodbye!");
-                process.exit(0);
+                case "5":
+                    console.log("\nGoodbye!");
+                    process.exit(0);
 
-            default:
-                console.log("\nInvalid choice!");
-                readline.question("\nPress Enter to continue...");
+                default:
+                    console.log("\nInvalid choice!");
+                    readline.question("\nPress Enter to continue...");
+            }
+        } catch (error) {
+            // NEW: an error (e.g. no internet) no longer closes the CLI
+            console.log(`\nError: ${error.message}`);
+            readline.question("\nPress Enter to continue...");
         }
     }
 }

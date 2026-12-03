@@ -74,3 +74,9 @@ serviceAccountKey.json
 
 # Firebase credentials
 serviceAccountKey.json
+
+# Visual Studio settings
+.vs/
+
+# Reports created by the CLI (Optimisation Report)
+reports/
