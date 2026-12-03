@@ -78,6 +78,8 @@ async function main() {
             reduction_percent: reduction,
             status: data.optimization_status ||
                 (ecoPath ? "" : "not optimised"),
+            // Empty for materials made by the older function
+            method: data.optimization_method || "",
         });
     }
 
@@ -93,14 +95,15 @@ async function main() {
 
     // ---------- Markdown ----------
     const md = [
-        "| Material | Type | Original (MB) | Optimised (MB) | Reduction |",
-        "|---|---|---|---|---|",
+        "| Material | Type | Original (MB) | Optimised (MB) | Reduction | Method |",
+        "|---|---|---|---|---|---|",
     ];
     for (const r of rows) {
         md.push(
             `| ${r.title} | ${r.type} | ${mb(r.original_bytes)} | ` +
             `${r.optimised_bytes == null ? "n/a (not optimised)" : mb(r.optimised_bytes)} | ` +
-            `${r.reduction_percent === "" ? "n/a" : r.reduction_percent + " %"} |`,
+            `${r.reduction_percent === "" ? "n/a" : r.reduction_percent + " %"} | ` +
+            `${(r.method || (r.optimised_bytes == null ? "" : "older function")).replace(/\|/g, "/")} |`,
         );
     }
     md.push("", `Generated ${new Date().toISOString()} from ${rows.length} materials.`);
@@ -113,6 +116,12 @@ async function main() {
     if (missing.length > 0) {
         console.log(`WARNING: ${missing.length} image/video material(s) have no optimised file:`);
         for (const r of missing) console.log(`  - ${r.title} (${r.id})`);
+    }
+    const older = rows.filter((r) => r.optimised_bytes != null && !r.method);
+    if (older.length > 0) {
+        console.log(`WARNING: ${older.length} material(s) were optimised by the OLDER function ` +
+            "(different settings). Re-upload them before the experiment:");
+        for (const r of older) console.log(`  - ${r.title} (${r.id})`);
     }
     process.exit(0);
 }
